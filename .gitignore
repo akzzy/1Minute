@@ -4,6 +4,7 @@ node_modules/
 .DS_Store
 *.zip
 *.png
+!docs/screenshots/*.png
 *.json
 !package.json
 !package-lock.json
