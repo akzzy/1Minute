@@ -106,13 +106,13 @@ async function rewritePendingArticles(supabase, logger, limit = 10) {
   // Only rewrite articles from the last 24 hours
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
-  // ── Crash Recovery: Reset stale in_progress articles (>10 min) ──
+  // ── Crash Recovery: Reset stale in_progress articles (>10 min or missing timestamp) ──
   const tenMinsAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
   const { data: staleInProgress } = await supabase
     .from('articles')
     .select('id, title')
     .eq('rewrite_status', 'in_progress')
-    .lt('rewritten_at', tenMinsAgo);
+    .or(`rewritten_at.lt.${tenMinsAgo},rewritten_at.is.null`);
 
   if (staleInProgress && staleInProgress.length > 0) {
     for (const stale of staleInProgress) {
@@ -235,7 +235,10 @@ async function rewritePendingArticles(supabase, logger, limit = 10) {
       const nextFailStatus = originalStatus === 'pending' ? 'failed' : 'permanently_failed';
       await supabase
         .from('articles')
-        .update({ rewrite_status: nextFailStatus })
+        .update({
+          rewrite_status: nextFailStatus,
+          ...(nextFailStatus === 'permanently_failed' && { original_content: null })
+        })
         .eq('id', article.id);
         
       // Increment failed count and move to next article
@@ -256,7 +259,8 @@ async function rewritePendingArticles(supabase, logger, limit = 10) {
           read_time: aiResult.read_time,
           image_url: finalImageUrl,
           rewrite_status: 'completed',
-          rewritten_at: new Date().toISOString()
+          rewritten_at: new Date().toISOString(),
+          original_content: null // Free raw text storage once rewritten
         })
         .eq('id', article.id);
 
@@ -693,7 +697,18 @@ export function startCronJobs(fastify) {
     });
   });
 
-  fastify.log.info(`[CronJobs] Fetch: every ${fetchInterval} min | Rewrite: every ${rewriteInterval} min`);
+  // ── Daily Storage Retention Job: Runs at 03:00 UTC ──
+  cron.schedule('0 3 * * *', async () => {
+    try {
+      const { data, error } = await fastify.supabase.rpc('prune_old_storage');
+      if (error) throw error;
+      fastify.log.info(`[StorageRetention] Pruned storage: ${JSON.stringify(data)}`);
+    } catch (err) {
+      fastify.log.error(`[StorageRetention] Failed: ${err.message}`);
+    }
+  });
+
+  fastify.log.info(`[CronJobs] Fetch: every ${fetchInterval} min | Rewrite: every ${rewriteInterval} min | Retention: daily 03:00 UTC`);
 }
 
 /**
