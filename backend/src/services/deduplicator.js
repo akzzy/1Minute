@@ -97,7 +97,7 @@ export async function askAIIfDuplicate(title1, title2) {
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
       const response = await axios.post('https://integrate.api.nvidia.com/v1/chat/completions', {
-        model: 'meta/llama-3.3-70b-instruct',
+        model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
         messages: [
           {
             role: 'system',
@@ -110,7 +110,8 @@ export async function askAIIfDuplicate(title1, title2) {
         ],
         response_format: { type: 'json_object' },
         temperature: 0,
-        max_tokens: 20
+        max_tokens: 40,
+        chat_template_kwargs: { enable_thinking: false }
       }, {
         headers: {
           'Content-Type': 'application/json',

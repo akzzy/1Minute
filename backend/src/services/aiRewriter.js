@@ -174,9 +174,12 @@ async function rewriteWithCerebras(title, content) {
 }
 
 /**
- * Backup: NVIDIA meta/llama-3.3-70b-instruct (no token limit, only rate limit, but unreliable under heavy traffic)
+ * Primary/Secondary via NVIDIA NIM (no token limit, 40 RPM)
  */
-async function rewriteWithNvidia(title, content) {
+const NVIDIA_PRIMARY_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
+const NVIDIA_SECONDARY_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+
+async function rewriteWithNvidia(title, content, model = NVIDIA_PRIMARY_MODEL) {
   const apiKey = process.env.NVIDIA_API_KEY;
   if (!apiKey) throw new Error('NVIDIA_API_KEY not configured in .env');
 
@@ -188,7 +191,7 @@ async function rewriteWithNvidia(title, content) {
   const userPrompt = buildRewritePrompt(title, content);
 
   const completion = await client.chat.completions.create({
-    model: 'mistralai/mistral-nemotron',
+    model,
     messages: [
       { role: 'system', content: REWRITE_SYSTEM_PROMPT },
       { role: 'user', content: userPrompt }
@@ -197,14 +200,15 @@ async function rewriteWithNvidia(title, content) {
     top_p: 0.7,
     max_tokens: 4096,
     stream: false,
-    response_format: { type: 'json_object' }
+    response_format: { type: 'json_object' },
+    chat_template_kwargs: { enable_thinking: false }
   });
 
   const responseText = completion.choices?.[0]?.message?.content;
-  if (!responseText) throw new Error('Empty response from NVIDIA');
+  if (!responseText) throw new Error(`Empty response from NVIDIA (${model})`);
 
-  // 10s sleep between NVIDIA requests to stay under 40 RPM limit
-  await sleep(10000);
+  // Sleep between NVIDIA requests to stay comfortably under 40 RPM limit
+  await sleep(5000);
 
   return parseAIResponse(responseText);
 }
@@ -213,9 +217,9 @@ async function rewriteWithNvidia(title, content) {
  * Rewrite a single article.
  * 
  * Strategy:
- *   1. Try NVIDIA (primary — 40 RPM, no token limit)
- *   2. If NVIDIA fails (traffic/rate limit) → Fallback to Cerebras
- *   3. If Cerebras hits daily token limit → permanently block Cerebras for the day
+ *   1. Try NVIDIA primary (nemotron-3.5-super-vl-120b-a12b)
+ *   2. If that fails → Try NVIDIA secondary (nemotron-3.5-lightning-30b-a3b)
+ *   3. If NVIDIA fails → Fallback to Cerebras (unless blocked for 402/daily quota)
  * 
  * Content is automatically compressed before hitting any LLM to save tokens.
  */
@@ -229,19 +233,19 @@ export async function rewriteArticle(title, content, logger = console, maxRetrie
     logger.info?.(`[AIRewriter] Compressed: ${originalWordCount} → ${compressedWordCount} words (${Math.round((1 - compressedWordCount / originalWordCount) * 100)}% reduction)`);
   }
 
-  // ── Primary: NVIDIA (no token limit) ──
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // ── Primary & Secondary: NVIDIA NIM ──
+  const nvidiaModels = [NVIDIA_PRIMARY_MODEL, NVIDIA_SECONDARY_MODEL];
+  for (let i = 0; i < nvidiaModels.length; i++) {
+    const model = nvidiaModels[i];
     try {
-      const result = await rewriteWithNvidia(title, compressed);
-      logger.info?.(`[AIRewriter] ✅ NVIDIA OK: "${title.substring(0, 50)}"`);
+      const result = await rewriteWithNvidia(title, compressed, model);
+      logger.info?.(`[AIRewriter] ✅ NVIDIA (${model}) OK: "${title.substring(0, 50)}"`);
       return result;
     } catch (error) {
       const errMsg = error.message || '';
-      logger.warn?.(`[AIRewriter] NVIDIA failed (attempt ${attempt}): ${errMsg.substring(0, 150)}`);
-      
-      if (attempt < 2) {
-        await sleep(5000); // Brief wait before NVIDIA retry
-        continue;
+      logger.warn?.(`[AIRewriter] NVIDIA (${model}) failed: ${errMsg.substring(0, 150)}`);
+      if (i < nvidiaModels.length - 1) {
+        await sleep(3000);
       }
     }
   }
@@ -256,11 +260,12 @@ export async function rewriteArticle(title, content, logger = console, maxRetrie
         return result;
       } catch (error) {
         const errMsg = error.message || '';
+        const isBillingBlocked = error.status === 402 || errMsg.includes('402') || errMsg.includes('Payment required');
         const isDailyLimit = errMsg.includes('Tokens per day') || errMsg.includes('tokens per day') || errMsg.includes('daily');
         const isRateLimit = error.status === 429 || errMsg.includes('429') || errMsg.includes('rate_limit');
 
-        if (isDailyLimit) {
-          logger.warn?.(`[AIRewriter] Cerebras Daily Limit Reached. Blocking for today.`);
+        if (isBillingBlocked || isDailyLimit) {
+          logger.warn?.(`[AIRewriter] Cerebras unavailable (${isBillingBlocked ? '402 billing' : 'daily limit'}). Blocking for today.`);
           blockCerebrasForDay();
           break;
         }
