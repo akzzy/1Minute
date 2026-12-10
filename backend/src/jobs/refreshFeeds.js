@@ -106,30 +106,19 @@ async function rewritePendingArticles(supabase, logger, limit = 10) {
   // Only rewrite articles from the last 24 hours
   const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
-  // ── Crash Recovery: Reset stale in_progress articles (>10 min or missing timestamp) ──
-  const tenMinsAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  // ── Crash Recovery: Reset any stale in_progress articles (>2 min or missing timestamp) ──
+  const twoMinsAgo = new Date(Date.now() - 2 * 60 * 1000).toISOString();
   const { data: staleInProgress } = await supabase
     .from('articles')
     .select('id, title')
     .eq('rewrite_status', 'in_progress')
-    .or(`rewritten_at.lt.${tenMinsAgo},rewritten_at.is.null`);
+    .or(`rewritten_at.lt.${twoMinsAgo},rewritten_at.is.null`);
 
   if (staleInProgress && staleInProgress.length > 0) {
     for (const stale of staleInProgress) {
-      await supabase.from('articles').update({ rewrite_status: 'failed' }).eq('id', stale.id);
+      await supabase.from('articles').update({ rewrite_status: 'pending' }).eq('id', stale.id);
       logger.warn(`[AIRewrite] Reset stale in_progress article: "${stale.title.substring(0, 50)}"`);
     }
-  }
-
-  // ── Job-Level Guard: If any articles are currently in_progress, another worker is active ──
-  const { count: activeCount } = await supabase
-    .from('articles')
-    .select('*', { count: 'exact', head: true })
-    .eq('rewrite_status', 'in_progress');
-
-  if (activeCount > 0) {
-    logger.info('[AIRewrite] Another worker is already rewriting articles. Skipping.');
-    return { successCount: 0, failedCount: 0 };
   }
 
   // Alert system for old stuck articles
@@ -291,26 +280,21 @@ async function rewritePendingArticles(supabase, logger, limit = 10) {
  * are collected in memory first, then deduplicated as a single batch against
  * each other AND against existing DB articles, before anything is written.
  */
+let fetchJobRunning = false;
+
 export async function refreshAllFeeds(fastify) {
+  if (fetchJobRunning) {
+    fastify.log.warn('[RefreshFeeds] Fetch job already running in this process. Skipping.');
+    return;
+  }
+
+  fetchJobRunning = true;
   const startTime = Date.now();
   const supabase = fastify.supabase;
   const logger = fastify.log;
 
-  // ── Database Lock: Prevent concurrent instances (cPanel Passenger spawns multiple workers) ──
-  const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString();
-  const { data: activeRuns } = await supabase
-    .from('cron_runs')
-    .select('id')
-    .gte('started_at', thirtyMinsAgo)
-    .is('completed_at', null)
-    .limit(1);
-
-  if (activeRuns && activeRuns.length > 0) {
-    logger.warn('[RefreshFeeds] ⚠️ Another cron process is already running. Skipping this instance to prevent duplicates.');
-    return;
-  }
-
-  // Acquire lock
+  try {
+  // Record run in cron_runs for telemetry (no multi-worker DB lock needed on single-instance Render)
   const { data: lockRecord, error: lockErr } = await supabase
     .from('cron_runs')
     .insert({ started_at: new Date(startTime).toISOString() })
@@ -318,7 +302,7 @@ export async function refreshAllFeeds(fastify) {
     .single();
 
   if (lockErr || !lockRecord) {
-    logger.error(`[RefreshFeeds] Failed to acquire lock: ${lockErr?.message || 'Unknown error'}`);
+    logger.error(`[RefreshFeeds] Failed to create cron_runs record: ${lockErr?.message || 'Unknown error'}`);
     return;
   }
 
@@ -612,6 +596,9 @@ export async function refreshAllFeeds(fastify) {
 
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
   logger.info(`[RefreshFeeds] Fetch cycle complete. ${insertedCount} stored, ${skippedCount} duplicates dropped in ${elapsed}s`);
+  } finally {
+    fetchJobRunning = false;
+  }
 }
 
 // ── Independent Rewrite Job ──
@@ -661,11 +648,44 @@ async function rewriteJob(fastify) {
 }
 
 /**
+ * On single-instance Render startup, reset any orphaned in_progress rows or
+ * incomplete cron_runs created before this container booted.
+ */
+async function recoverOrphanedJobs(supabase, logger, bootTime) {
+  try {
+    const { data: stuckArticles } = await supabase
+      .from('articles')
+      .update({ rewrite_status: 'pending' })
+      .eq('rewrite_status', 'in_progress')
+      .or(`rewritten_at.lt.${bootTime},rewritten_at.is.null`)
+      .select('id');
+
+    if (stuckArticles?.length > 0) {
+      logger.warn(`[Startup] Reset ${stuckArticles.length} orphaned in_progress article(s) to pending.`);
+    }
+
+    await supabase
+      .from('cron_runs')
+      .update({ completed_at: new Date().toISOString() })
+      .is('completed_at', null)
+      .lt('started_at', bootTime);
+  } catch (err) {
+    logger.warn(`[Startup] Orphan recovery check failed: ${err.message}`);
+  }
+}
+
+/**
  * Start both cron jobs: Fetch (every 15 min) + Rewrite (every 5 min).
  */
 export function startCronJobs(fastify) {
   const fetchInterval = parseInt(process.env.REFRESH_INTERVAL || '15', 10);
   const rewriteInterval = 5; // minutes
+  const bootTime = new Date().toISOString();
+
+  // ── Startup Recovery: Clear any locks left before this container booted (~15s) ──
+  setTimeout(() => {
+    recoverOrphanedJobs(fastify.supabase, fastify.log, bootTime);
+  }, 15000);
 
   // ── Fetch Job: Initial run after short delay ──
   setTimeout(() => {
